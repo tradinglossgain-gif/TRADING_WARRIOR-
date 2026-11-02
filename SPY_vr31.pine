@@ -1,0 +1,835 @@
+//@version=6
+indicator("SPY vr31 — Trend + Liquidity + Macro/Flow Filters + Trail + Webhook", shorttitle="vr31", overlay=true, max_boxes_count=100, max_lines_count=200, max_labels_count=300)
+// vr31 = v30 (PSAR / EMA 10-15-22 / sweeps / order flow) plus filters that remove low-quality trades
+// and a trail that lets the good ones run:
+//   QUALITY   trend entries need ADX strength, 15m alignment, MFI on the right side and no over-extension.
+//   MACRO     optional VIX risk-off block for calls, and a blackout window around high-impact events
+//             (CPI, FOMC, NFP...) you list in the settings. TradingView has no news feed, so event times are typed in.
+//   FLOW      buyers/sellers (volume delta) + MFI extend the target while they agree.
+//   TRAIL     once +1R is reached the stop ratchets to lock profit (15% of open profit given back by default).
+//   WEBHOOK   same JSON the Render receiver expects (token, trade_id, ENTRY / EXIT_SL / EXIT_TP / EXPIRE).
+//
+// HONEST LIMITS: TradingView has no bid/ask, footprint or tape; "order flow" is volume delta ESTIMATED from
+// lower-timeframe candles. Signals fire at bar close. Filters reduce losers, they do not remove them, and no
+// filter can guarantee profit. The Render receiver keeps its own initial stop/target and does not move them;
+// the trailed exit reaches it as an EXIT alert when the chart's trailed stop is touched.
+
+// ───────────────────────── Inputs ─────────────────────────
+groupTrend = "Trend engine — PSAR + EMA stack"
+fastLength = input.int(10, "Fast EMA", minval=1, group=groupTrend)
+midLength = input.int(15, "Mid EMA", minval=2, group=groupTrend)
+slowLength = input.int(22, "Slow EMA", minval=3, group=groupTrend)
+stackMode = input.string("Full stack (fast>mid>slow)", "EMA stack rule", options=["Full stack (fast>mid>slow)", "Fast pair only (fast>mid, earlier)"], group=groupTrend)
+sarStart = input.float(0.02, "PSAR start", minval=0.001, step=0.005, group=groupTrend)
+sarInc = input.float(0.02, "PSAR increment", minval=0.001, step=0.005, group=groupTrend)
+sarMax = input.float(0.2, "PSAR maximum", minval=0.05, step=0.05, group=groupTrend)
+useFresh = input.bool(true, "Entry: FRESH trend (PSAR + stack first agree)", group=groupTrend)
+usePullback = input.bool(true, "Entry: PULLBACK into the fast EMA inside a trend", group=groupTrend)
+useBreakout = input.bool(true, "Entry: BREAKOUT displacement inside a trend", group=groupTrend)
+pullTolATR = input.float(0.25, "Pullback zone beyond the fast EMA (ATR)", minval=0.0, step=0.05, group=groupTrend)
+trendRvol = input.float(1.0, "FRESH entry min relative volume", minval=0.1, step=0.1, group=groupTrend)
+dispATR = input.float(1.0, "Breakout candle min range (ATR)", minval=0.5, step=0.1, group=groupTrend)
+dispBody = input.float(0.6, "Breakout candle body / range min", minval=0.3, maxval=0.95, step=0.05, group=groupTrend)
+dispRvol = input.float(1.3, "Breakout candle min relative volume", minval=0.5, step=0.1, group=groupTrend)
+breakLookback = input.int(12, "Structure lookback for the breakout (bars)", minval=4, maxval=60, group=groupTrend)
+exitOnSarFlip = input.bool(false, "Close the frame when PSAR flips against it", group=groupTrend)
+
+groupLevels = "Liquidity pools & grabs"
+useSweeps = input.bool(true, "Enable liquidity-grab entries", group=groupLevels)
+usePDHL = input.bool(true, "Previous-day high / low", group=groupLevels)
+useON = input.bool(true, "Overnight + premarket high / low (needs extended-hours data)", group=groupLevels)
+useOR = input.bool(true, "Opening-range high / low", group=groupLevels)
+orMins = input.int(15, "Opening range length (minutes)", minval=5, maxval=60, group=groupLevels)
+swingLookback = input.int(24, "Rolling swing high / low lookback (bars)", minval=6, maxval=100, group=groupLevels)
+minPenATR = input.float(0.05, "Min poke beyond the level (ATR)", minval=0, step=0.01, group=groupLevels)
+sweepRvol = input.float(1.2, "Min relative volume on a grab", minval=0.5, step=0.1, group=groupLevels)
+reclaimBars = input.int(3, "Bars allowed to reclaim after the poke", minval=1, maxval=10, group=groupLevels)
+wickMin = input.float(0.35, "Min rejection wick (fraction of candle range)", minval=0.1, maxval=0.9, step=0.05, group=groupLevels)
+allowCounterSweeps = input.bool(true, "Allow counter-trend grabs (major pool + strong volume only)", group=groupLevels)
+counterRvol = input.float(1.5, "Counter-trend grab min relative volume", minval=0.5, step=0.1, group=groupLevels)
+grabMemory = input.int(12, "A grab counts as 'recent' for this many bars", minval=2, maxval=60, group=groupLevels)
+showLevels = input.bool(true, "Draw liquidity levels", group=groupLevels)
+
+groupFlow = "Order flow & score"
+confirmClose = input.float(0.55, "Trigger candle close strength (0.5–0.8)", minval=0.5, maxval=0.9, step=0.05, group=groupFlow)
+needDelta = input.bool(true, "Require volume delta in the trade direction on the trigger candle", group=groupFlow)
+minScore = input.int(65, "Minimum confluence score (0–100)", minval=0, maxval=100, group=groupFlow)
+maxTradesPerDay = input.int(6, "Max entries per day", minval=1, maxval=30, group=groupFlow)
+
+groupQuality = "vr31 quality filters (trend entries)"
+useAdx = input.bool(true, "Require ADX strength (skips choppy PSAR whipsaws)", group=groupQuality)
+adxLen = input.int(14, "ADX length", minval=2, group=groupQuality)
+adxMin = input.float(18.0, "Minimum ADX", minval=5, step=0.5, group=groupQuality)
+requireHTF = input.bool(true, "Require the 15m trend to agree", group=groupQuality)
+requireMfi = input.bool(true, "Require MFI on the trade side (calls >= 50, puts <= 50)", group=groupQuality)
+mfiLen = input.int(14, "MFI length", minval=2, group=groupQuality)
+maxStretchATR = input.float(1.6, "Skip trend entries stretched more than this beyond the fast EMA (ATR)", minval=0.5, step=0.1, group=groupQuality)
+
+groupMacro = "vr31 macro / fundamentals"
+useVix = input.bool(false, "Use VIX: block CALLs while VIX is high and rising", group=groupMacro)
+vixSymbol = input.symbol("AMEX:SPY", "VIX symbol (set CBOE:VIX before enabling)", group=groupMacro)
+vixMax = input.float(25.0, "VIX level that counts as risk-off", minval=10, step=0.5, group=groupMacro)
+useEvents = input.bool(true, "Blackout around high-impact events", group=groupMacro)
+eventList = input.string("", "Events, New York time, comma separated: YYYY-MM-DD HH:MM", group=groupMacro, tooltip="Example: 2026-11-04 08:30, 2026-11-05 14:00. Enter CPI, FOMC, NFP, PPI, big earnings. Leave empty for none.")
+eventBefore = input.int(30, "No new entries this many minutes before an event", minval=0, maxval=240, group=groupMacro)
+eventAfter = input.int(45, "...and this many minutes after", minval=0, maxval=240, group=groupMacro)
+
+groupTrail = "vr31 trail (let winners run)"
+useTrail = input.bool(true, "Trail the stop behind the best price", group=groupTrail)
+trailStartR = input.float(1.0, "Start trailing once open profit reaches (R)", minval=0.25, step=0.25, group=groupTrail)
+giveBackPct = input.float(15.0, "Stop sits this % of open profit behind the best price", minval=1, maxval=95, step=1, group=groupTrail)
+useFlowTP = input.bool(true, "Extend the target while buyers/sellers + MFI agree", group=groupTrail)
+tpAheadR = input.float(1.0, "Extended target sits this many R beyond price", minval=0.25, step=0.25, group=groupTrail)
+
+groupRisk = "Risk frame — SPY prices"
+atrLength = input.int(14, "ATR length", minval=1, group=groupRisk)
+stopBars = input.int(5, "Stop: lowest low / highest high of the last N bars (trend entries)", minval=2, maxval=20, group=groupRisk)
+stopBufferATR = input.float(0.15, "Stop buffer beyond the swing / sweep (ATR)", minval=0, step=0.05, group=groupRisk)
+minimumRiskATR = input.float(0.35, "Minimum stop distance (ATR)", minval=0.1, step=0.05, group=groupRisk)
+maxRiskATR = input.float(2.0, "Skip the trade if the stop is wider than (ATR)", minval=0.5, step=0.25, group=groupRisk)
+rewardR = input.float(2.0, "Fallback target for SWEEP entries (R)", minval=0.5, maxval=10, step=0.25, group=groupRisk)
+trendRewardR = input.float(3.0, "Fallback target for trend entries (R)", minval=0.5, maxval=10, step=0.25, group=groupRisk)
+useStructTP = input.bool(true, "Target the nearest opposite liquidity pool when it is within the R range below", group=groupRisk)
+minTPR = input.float(1.5, "Structural target: min R", minval=1.0, step=0.25, group=groupRisk)
+maxTPR = input.float(4.0, "Structural target: max R", minval=1.5, step=0.25, group=groupRisk)
+riskDollars = input.float(750.0, "Risk per trade in $ (sizes SPY share qty)", minval=1, group=groupRisk)
+contracts = input.int(5, "Reference option contracts (display only)", minval=1, maxval=20, group=groupRisk)
+
+groupSession = "Session"
+regularHoursOnly = input.bool(true, "Signals only during 09:30–16:00 New York", group=groupSession)
+skipOpenMins = input.int(5, "No entries in the first N minutes after the open", minval=0, maxval=60, group=groupSession)
+noEntryLastMins = input.int(15, "No new entries in the last N minutes", minval=0, maxval=120, group=groupSession)
+flattenEOD = input.bool(true, "Close any open frame at 15:55 New York (0DTE safety)", group=groupSession)
+
+groupWebhook = "Automation (webhook)"
+sendWebhook = input.bool(true, "Send JSON payloads through alert()", group=groupWebhook)
+webhookToken = input.string("", "Webhook token (must match WEBHOOK_TOKEN on Render)", group=groupWebhook)
+
+groupDisplay = "Display"
+statDays = input.int(20, "Dashboard stats window (days)", minval=1, maxval=60, group=groupDisplay)
+frameBars = input.int(15, "Frame width (bars)", minval=4, maxval=100, group=groupDisplay)
+keepFrames = input.int(6, "Recent frames to keep on chart", minval=1, maxval=20, group=groupDisplay)
+showContext = input.bool(true, "Show dashboard", group=groupDisplay)
+tablePosStr = input.string(position.top_right, "Dashboard position", options=[position.top_right, position.top_left, position.bottom_right, position.bottom_left], group=groupDisplay)
+showStatusLabel = input.bool(true, "Show on-chart status label", group=groupDisplay)
+showTrend = input.bool(true, "Show EMAs, PSAR and VWAP", group=groupDisplay)
+
+if fastLength >= midLength or midLength >= slowLength
+    runtime.error("EMA lengths must satisfy fast < mid < slow (default 10 / 15 / 22).")
+if syminfo.ticker != "SPY" or not timeframe.isminutes or timeframe.multiplier > 5
+    runtime.error("Use standard SPY 1–5 minute candles, preferably 5 minutes (1 minute for earlier alerts).")
+
+// ───────────────────────── Core series ─────────────────────────
+fast = ta.ema(close, fastLength)
+mid = ta.ema(close, midLength)
+slow = ta.ema(close, slowLength)
+sarVal = ta.sar(sarStart, sarInc, sarMax)
+vwapPrice = ta.vwap(hlc3)
+atrValue = ta.atr(atrLength)
+recentLow = ta.lowest(low, stopBars)
+recentHigh = ta.highest(high, stopBars)
+volumeMean = ta.sma(volume, 20)
+rvol = volumeMean > 0 ? volume / volumeMean : na
+float rng = high - low
+float closePos = rng > 0 ? (close - low) / rng : 0.5
+float lowerWick = rng > 0 ? (math.min(open, close) - low) / rng : 0.0
+float upperWick = rng > 0 ? (high - math.max(open, close)) / rng : 0.0
+float bosHi = ta.highest(high, breakLookback)[1]
+float bosLo = ta.lowest(low, breakLookback)[1]
+
+[diPlus, diMinus, adxV] = ta.dmi(adxLen, adxLen)
+float mfiV = ta.mfi(hlc3, mfiLen)
+
+// Previous completed higher-timeframe candles only; no developing HTF bias.
+[close15, ema15TF] = request.security(syminfo.tickerid, "15", [close[1], ta.ema(close, 20)[1]], lookahead=barmerge.lookahead_on)
+[close60, ema60TF] = request.security(syminfo.tickerid, "60", [close[1], ta.ema(close, 20)[1]], lookahead=barmerge.lookahead_on)
+float dayOpen = request.security(syminfo.tickerid, "D", open, lookahead=barmerge.lookahead_on)
+
+// Macro: VIX (only used when enabled; the default symbol is SPY so alerts can always be saved)
+float vixRaw = request.security(vixSymbol, timeframe.period, close)
+float vixV = useVix ? vixRaw : na
+float vixEma = ta.ema(vixV, 10)
+bool vixRiskOff = useVix and not na(vixV) and vixV > vixMax and vixV > vixEma
+
+// Macro: event blackout window from the typed list (New York time)
+bool inEvent = false
+if useEvents and str.length(eventList) > 0
+    array<string> evs = str.split(eventList, ",")
+    for e in evs
+        string t = str.trim(e)
+        if str.length(t) >= 16
+            int ey = int(str.tonumber(str.substring(t, 0, 4)))
+            int emo = int(str.tonumber(str.substring(t, 5, 7)))
+            int ed = int(str.tonumber(str.substring(t, 8, 10)))
+            int eh = int(str.tonumber(str.substring(t, 11, 13)))
+            int emi = int(str.tonumber(str.substring(t, 14, 16)))
+            int evT = timestamp("America/New_York", ey, emo, ed, eh, emi, 0)
+            if time >= evT - eventBefore * 60000 and time <= evT + eventAfter * 60000
+                inEvent := true
+
+// ───────────────────────── Trend engine: PSAR + EMA stack ─────────────────────────
+bool stackFull = stackMode == "Full stack (fast>mid>slow)"
+bool stackBull = stackFull ? (fast > mid and mid > slow) : fast > mid
+bool stackBear = stackFull ? (fast < mid and mid < slow) : fast < mid
+bool sarBull = sarVal < close
+bool sarBear = sarVal > close
+bool bullTrend = stackBull and sarBull
+bool bearTrend = stackBear and sarBear
+bool freshBull = bullTrend and not bullTrend[1]
+bool freshBear = bearTrend and not bearTrend[1]
+
+// ───────────────────────── Order flow (estimated volume delta) ─────────────────────────
+// Each 1-minute bar splits its volume by where it closed inside its own range, then the splits are
+// summed inside each chart bar. A 1-minute chart uses 1-second bars (needs seconds data).
+string ltf = timeframe.in_seconds() > 60 ? "1" : "1S"
+array<float> ltfDelta = request.security_lower_tf(syminfo.tickerid, ltf, high > low ? volume * (2 * close - high - low) / (high - low) : 0.0)
+float chartDelta = rng > 0 ? volume * (2 * close - high - low) / rng : 0.0
+float barDelta = array.size(ltfDelta) > 0 ? array.sum(ltfDelta) : chartDelta
+float deltaSum = math.sum(barDelta, 3)
+
+var float cvdAcc = 0.0
+if timeframe.change("D")
+    cvdAcc := 0.0
+cvdAcc += barDelta
+float cvdEma = ta.ema(cvdAcc, 10)
+bool cvdUp = cvdAcc > cvdEma
+bool bullFlowOK = not needDelta or barDelta > 0
+bool bearFlowOK = not needDelta or barDelta < 0
+bool flowBull = barDelta > 0 and mfiV > 50 and mfiV > mfiV[1]
+bool flowBear = barDelta < 0 and mfiV < 50 and mfiV < mfiV[1]
+
+bool dispBull = rng >= atrValue * dispATR and close > open and math.abs(close - open) >= dispBody * rng and nz(rvol) >= dispRvol and barDelta > 0 and close > bosHi
+bool dispBear = rng >= atrValue * dispATR and close < open and math.abs(close - open) >= dispBody * rng and nz(rvol) >= dispRvol and barDelta < 0 and close < bosLo
+
+// ───────────────────────── Session ─────────────────────────
+inRegularHours = not na(time(timeframe.period, "0930-1600:23456", "America/New_York"))
+int minsSinceOpen = hour(time, "America/New_York") * 60 + minute(time, "America/New_York") - 570
+bool sessionOK = not regularHoursOnly or inRegularHours
+bool timeOK = not inRegularHours or (minsSinceOpen >= skipOpenMins and minsSinceOpen <= 390 - noEntryLastMins)
+bool openBar = session.isfirstbar_regular
+
+var int tradesToday = 0
+if timeframe.change("D")
+    tradesToday := 0
+bool dayOK = tradesToday < maxTradesPerDay
+
+// ───────────────────────── Liquidity pools ─────────────────────────
+[pdhRaw, pdlRaw] = request.security(syminfo.tickerid, "D", [high[1], low[1]], lookahead=barmerge.lookahead_on)
+
+var float ethHi = na
+var float ethLo = na
+var float onHi = na
+var float onLo = na
+if openBar
+    onHi := ethHi
+    onLo := ethLo
+    ethHi := na
+    ethLo := na
+if not inRegularHours
+    ethHi := na(ethHi) ? high : math.max(ethHi, high)
+    ethLo := na(ethLo) ? low : math.min(ethLo, low)
+
+var float orHi = na
+var float orLo = na
+bool inOR = inRegularHours and minsSinceOpen < orMins
+if openBar
+    orHi := high
+    orLo := low
+else if inOR
+    orHi := math.max(orHi, high)
+    orLo := math.min(orLo, low)
+bool orReady = inRegularHours and minsSinceOpen >= orMins
+
+float pdh = usePDHL ? pdhRaw : na
+float pdl = usePDHL ? pdlRaw : na
+float onH = useON ? onHi : na
+float onL = useON ? onLo : na
+float orH = useOR and orReady ? orHi : na
+float orL = useOR and orReady ? orLo : na
+float swHi = ta.highest(high, swingLookback)[1]
+float swLo = ta.lowest(low, swingLookback)[1]
+
+array<float> hiLv = array.from(pdh, onH, orH, swHi)
+array<float> loLv = array.from(pdl, onL, orL, swLo)
+array<string> hiNm = array.from("PDH", "ONH", "ORH", "SWING HIGH")
+array<string> loNm = array.from("PDL", "ONL", "ORL", "SWING LOW")
+array<int> lvW = array.from(20, 15, 15, 10)
+
+plot(showLevels ? pdh : na, "PDH", color=color.new(color.yellow, 45), style=plot.style_linebr)
+plot(showLevels ? pdl : na, "PDL", color=color.new(color.yellow, 45), style=plot.style_linebr)
+plot(showLevels ? onH : na, "ONH", color=color.new(color.gray, 45), style=plot.style_linebr)
+plot(showLevels ? onL : na, "ONL", color=color.new(color.gray, 45), style=plot.style_linebr)
+plot(showLevels ? orH : na, "ORH", color=color.new(color.white, 50), style=plot.style_linebr)
+plot(showLevels ? orL : na, "ORL", color=color.new(color.white, 50), style=plot.style_linebr)
+plot(fast, "EMA fast", color=color.aqua, linewidth=2, display=showTrend ? display.all : display.none)
+plot(mid, "EMA mid", color=color.orange, linewidth=2, display=showTrend ? display.all : display.none)
+plot(slow, "EMA slow", color=color.yellow, linewidth=1, display=showTrend ? display.all : display.none)
+plot(sarVal, "PSAR", color=sarBull ? color.lime : color.red, style=plot.style_circles, linewidth=1, display=showTrend ? display.all : display.none)
+plot(vwapPrice, "VWAP", color=color.fuchsia, display=showTrend ? display.all : display.none)
+
+// ───────────────────────── Sweep detection (this bar) ─────────────────────────
+float pen = atrValue * minPenATR
+float bullLvl = na          // sell-side liquidity taken AND closed back above (same candle)
+string bullNm = ""
+int bullW = 0
+float armBullLvl = na       // sell-side liquidity taken, close still below -> wait for reclaim
+string armBullNm = ""
+int armBullW = 0
+float bearLvl = na          // buy-side liquidity taken AND closed back below (same candle)
+string bearNm = ""
+int bearW = 0
+float armBearLvl = na       // buy-side liquidity taken, close still above -> wait for reclaim
+string armBearNm = ""
+int armBearW = 0
+
+for i = 0 to array.size(loLv) - 1
+    float L = array.get(loLv, i)
+    if not na(L) and low < L - pen
+        int w = array.get(lvW, i)
+        if close > L
+            if na(bullLvl) or w > bullW
+                bullLvl := L
+                bullNm := array.get(loNm, i)
+                bullW := w
+        else
+            if na(armBullLvl) or w > armBullW
+                armBullLvl := L
+                armBullNm := array.get(loNm, i)
+                armBullW := w
+
+for i = 0 to array.size(hiLv) - 1
+    float H = array.get(hiLv, i)
+    if not na(H) and high > H + pen
+        int w = array.get(lvW, i)
+        if close < H
+            if na(bearLvl) or w > bearW
+                bearLvl := H
+                bearNm := array.get(hiNm, i)
+                bearW := w
+        else
+            if na(armBearLvl) or w > armBearW
+                armBearLvl := H
+                armBearNm := array.get(hiNm, i)
+                armBearW := w
+
+// Remember the last volume-backed grab on each side (score bonus for trend entries that follow one).
+var int lastBullGrab = -1000
+var int lastBearGrab = -1000
+if barstate.isconfirmed and nz(rvol) >= sweepRvol
+    if not na(bullLvl) or not na(armBullLvl)
+        lastBullGrab := bar_index
+    if not na(bearLvl) or not na(armBearLvl)
+        lastBearGrab := bar_index
+bool recentBullGrab = bar_index - lastBullGrab <= grabMemory
+bool recentBearGrab = bar_index - lastBearGrab <= grabMemory
+
+// ───────────────────────── Trigger logic ─────────────────────────
+bool dataReady = not na(atrValue) and not na(swHi) and not na(swLo) and not na(bosHi) and not na(bosLo) and not na(sarVal) and not na(slow)
+
+var int armSide = 0
+var int armBar = 0
+var float armLevel = na
+var float armExtreme = na
+var string armNm = ""
+var int armW = 0
+var float armRvol = 0.0
+
+bool callTrig = false
+string callType = ""
+string callName = ""
+float callBase = na
+int callW = 0
+float callRv = na
+bool putTrig = false
+string putType = ""
+string putName = ""
+float putBase = na
+int putW = 0
+float putRv = na
+bool killedLong = false
+bool killedShort = false
+
+if barstate.isconfirmed and dataReady
+    float tol = atrValue * pullTolATR
+    if useSweeps
+        // (1) pending sweep: poked a pool earlier, waiting for the reclaim candle
+        if armSide != 0 and bar_index > armBar
+            armExtreme := armSide == 1 ? math.min(armExtreme, low) : math.max(armExtreme, high)
+            float evRv = math.max(armRvol, nz(rvol))
+            if bar_index - armBar > reclaimBars
+                killedLong := armSide == 1
+                killedShort := armSide == -1
+                armSide := 0
+            else if armSide == 1 and close > armLevel and closePos >= confirmClose and bullFlowOK and evRv >= sweepRvol
+                callTrig := true
+                callType := "SWEEP"
+                callName := armNm
+                callBase := armExtreme
+                callW := armW
+                callRv := evRv
+                armSide := 0
+            else if armSide == -1 and close < armLevel and closePos <= 1 - confirmClose and bearFlowOK and evRv >= sweepRvol
+                putTrig := true
+                putType := "SWEEP"
+                putName := armNm
+                putBase := armExtreme
+                putW := armW
+                putRv := evRv
+                armSide := 0
+
+        // (2) same-candle grab: wick through the pool, close back inside, volume, rejection wick, delta
+        if not callTrig and not na(bullLvl) and lowerWick >= wickMin and closePos >= confirmClose and bullFlowOK and nz(rvol) >= sweepRvol
+            callTrig := true
+            callType := "SWEEP"
+            callName := bullNm
+            callBase := low
+            callW := bullW
+            callRv := rvol
+            armSide := 0
+        if not putTrig and not na(bearLvl) and upperWick >= wickMin and closePos <= 1 - confirmClose and bearFlowOK and nz(rvol) >= sweepRvol
+            putTrig := true
+            putType := "SWEEP"
+            putName := bearNm
+            putBase := high
+            putW := bearW
+            putRv := rvol
+            armSide := 0
+
+        // (3) arm a new pending sweep (poked, closed outside the pool)
+        if not callTrig and not putTrig and armSide == 0
+            if not na(armBullLvl)
+                armSide := 1
+                armBar := bar_index
+                armLevel := armBullLvl
+                armExtreme := low
+                armNm := armBullNm
+                armW := armBullW
+                armRvol := nz(rvol)
+            else if not na(armBearLvl)
+                armSide := -1
+                armBar := bar_index
+                armLevel := armBearLvl
+                armExtreme := high
+                armNm := armBearNm
+                armW := armBearW
+                armRvol := nz(rvol)
+
+    // (4) BREAKOUT: displacement candle breaking structure in the trend direction
+    if useBreakout
+        if dispBull and bullTrend and not callTrig
+            callTrig := true
+            callType := "BREAKOUT"
+            callName := "BOS"
+            callBase := low
+            callW := 15
+            callRv := rvol
+        if dispBear and bearTrend and not putTrig
+            putTrig := true
+            putType := "BREAKOUT"
+            putName := "BOS"
+            putBase := high
+            putW := 15
+            putRv := rvol
+
+    // (5) FRESH: PSAR and the EMA stack first agree
+    if useFresh
+        if freshBull and bullFlowOK and nz(rvol) >= trendRvol and not callTrig
+            callTrig := true
+            callType := "FRESH"
+            callName := "SAR+STACK"
+            callBase := recentLow
+            callW := 20
+            callRv := rvol
+        if freshBear and bearFlowOK and nz(rvol) >= trendRvol and not putTrig
+            putTrig := true
+            putType := "FRESH"
+            putName := "SAR+STACK"
+            putBase := recentHigh
+            putW := 20
+            putRv := rvol
+
+    // (6) PULLBACK: dip into the fast EMA inside an agreed trend, closed back out with delta
+    if usePullback
+        if bullTrend and bullTrend[1] and not freshBull and low <= fast + tol and close > fast and close > open and closePos >= confirmClose and bullFlowOK and not callTrig
+            callTrig := true
+            callType := "PULLBACK"
+            callName := "EMA"
+            callBase := recentLow
+            callW := 15
+            callRv := rvol
+        if bearTrend and bearTrend[1] and not freshBear and high >= fast - tol and close < fast and close < open and closePos <= 1 - confirmClose and bearFlowOK and not putTrig
+            putTrig := true
+            putType := "PULLBACK"
+            putName := "EMA"
+            putBase := recentHigh
+            putW := 15
+            putRv := rvol
+
+bool callCounter = callTrig and callType == "SWEEP" and bearTrend
+bool putCounter = putTrig and putType == "SWEEP" and bullTrend
+
+// ───────────────────────── Score, risk gate, final signals ─────────────────────────
+// Trigger base 10–20 | trend agreement 20 | event volume 0–10 | delta 15 | CVD 10 | VWAP 10 | 15m 10 | 60m 5 | recent grab 10
+// vr31 adds: ADX>25 5 | MFI side 5 | above/below day open 5 | VIX calm 5   (capped at 100)
+int scoreCall = 0
+if callTrig
+    scoreCall += callW
+    scoreCall += bullTrend ? 20 : 0
+    scoreCall += callRv >= 1.5 ? 10 : callRv >= 1.1 ? 5 : 0
+    scoreCall += barDelta > 0 ? 15 : 0
+    scoreCall += cvdUp ? 10 : 0
+    scoreCall += close > vwapPrice ? 10 : 0
+    scoreCall += close15 > ema15TF ? 10 : 0
+    scoreCall += close60 > ema60TF ? 5 : 0
+    scoreCall += recentBullGrab ? 10 : 0
+    scoreCall += adxV >= 25 ? 5 : 0
+    scoreCall += mfiV >= 50 ? 5 : 0
+    scoreCall += close > dayOpen ? 5 : 0
+    scoreCall += (useVix and not na(vixV) and vixV < vixEma) ? 5 : 0
+    scoreCall := math.min(scoreCall, 100)
+int scorePut = 0
+if putTrig
+    scorePut += putW
+    scorePut += bearTrend ? 20 : 0
+    scorePut += putRv >= 1.5 ? 10 : putRv >= 1.1 ? 5 : 0
+    scorePut += barDelta < 0 ? 15 : 0
+    scorePut += not cvdUp ? 10 : 0
+    scorePut += close < vwapPrice ? 10 : 0
+    scorePut += close15 < ema15TF ? 10 : 0
+    scorePut += close60 < ema60TF ? 5 : 0
+    scorePut += recentBearGrab ? 10 : 0
+    scorePut += adxV >= 25 ? 5 : 0
+    scorePut += mfiV <= 50 ? 5 : 0
+    scorePut += close < dayOpen ? 5 : 0
+    scorePut += (useVix and not na(vixV) and vixV > vixEma) ? 5 : 0
+    scorePut := math.min(scorePut, 100)
+
+float callStop = callTrig ? math.min(callBase - atrValue * stopBufferATR, close - atrValue * minimumRiskATR) : na
+float callRisk = callTrig ? close - callStop : na
+bool callRiskOK = callTrig and callRisk <= atrValue * maxRiskATR
+float putStop = putTrig ? math.max(putBase + atrValue * stopBufferATR, close + atrValue * minimumRiskATR) : na
+float putRisk = putTrig ? putStop - close : na
+bool putRiskOK = putTrig and putRisk <= atrValue * maxRiskATR
+
+bool callCounterOK = not callCounter or (allowCounterSweeps and nz(callRv) >= counterRvol and callW >= 15)
+bool putCounterOK = not putCounter or (allowCounterSweeps and nz(putRv) >= counterRvol and putW >= 15)
+
+// vr31 gates. Sweeps (reversal entries) skip the trend-quality gate; every entry respects the macro gate.
+bool adxOK = not useAdx or adxV >= adxMin
+bool callQualityOK = callType == "SWEEP" or (adxOK and (not requireHTF or close15 > ema15TF) and (not requireMfi or mfiV >= 50) and close - fast <= atrValue * maxStretchATR)
+bool putQualityOK = putType == "SWEEP" or (adxOK and (not requireHTF or close15 < ema15TF) and (not requireMfi or mfiV <= 50) and fast - close <= atrValue * maxStretchATR)
+bool callMacroOK = not inEvent and not vixRiskOff
+bool putMacroOK = not inEvent
+
+bool callOK = callTrig and sessionOK and timeOK and dayOK and scoreCall >= minScore and callRiskOK and callCounterOK and callQualityOK and callMacroOK
+bool putOK = putTrig and sessionOK and timeOK and dayOK and scorePut >= minScore and putRiskOK and putCounterOK and putQualityOK and putMacroOK
+bool callSignal = callOK and not putOK
+bool putSignal = putOK and not callOK
+
+var string lastBlock = "none yet"
+if barstate.isconfirmed
+    if callTrig and not callSignal
+        lastBlock := "CALL " + callType + " " + callName + ": " + (sessionOK ? "" : "outside session; ") + (timeOK ? "" : "time window; ") + (dayOK ? "" : "daily cap; ") + (scoreCall >= minScore ? "" : "score " + str.tostring(scoreCall) + "<" + str.tostring(minScore) + "; ") + (callRiskOK ? "" : "stop too wide; ") + (callCounterOK ? "" : "weak counter-trend grab; ") + (callQualityOK ? "" : "weak trend quality (ADX/15m/MFI/stretch); ") + (inEvent ? "event blackout; " : "") + (vixRiskOff ? "VIX risk-off; " : "") + (putOK ? "conflicting PUT" : "")
+    if putTrig and not putSignal
+        lastBlock := "PUT " + putType + " " + putName + ": " + (sessionOK ? "" : "outside session; ") + (timeOK ? "" : "time window; ") + (dayOK ? "" : "daily cap; ") + (scorePut >= minScore ? "" : "score " + str.tostring(scorePut) + "<" + str.tostring(minScore) + "; ") + (putRiskOK ? "" : "stop too wide; ") + (putCounterOK ? "" : "weak counter-trend grab; ") + (putQualityOK ? "" : "weak trend quality (ADX/15m/MFI/stretch); ") + (inEvent ? "event blackout; " : "") + (callOK ? "conflicting CALL" : "")
+
+plotshape(callSignal, "CALL signal", shape.labelup, location.belowbar, color.teal, text="CALL", textcolor=color.white, size=size.small)
+plotshape(putSignal, "PUT signal", shape.labeldown, location.abovebar, color.red, text="PUT", textcolor=color.white, size=size.small)
+plotshape(barstate.isconfirmed and nz(rvol) >= sweepRvol and (bullW >= 15 or armBullW >= 15), "Major sell-side liquidity grab", shape.diamond, location.belowbar, color.aqua, size=size.tiny)
+plotshape(barstate.isconfirmed and nz(rvol) >= sweepRvol and (bearW >= 15 or armBearW >= 15), "Major buy-side liquidity grab", shape.diamond, location.abovebar, color.aqua, size=size.tiny)
+plotshape(killedLong, "Sweep never reclaimed (long)", shape.xcross, location.belowbar, color.orange, size=size.tiny)
+plotshape(killedShort, "Sweep never reclaimed (short)", shape.xcross, location.abovebar, color.orange, size=size.tiny)
+plotshape(callTrig and not callSignal, "Long setup blocked", shape.xcross, location.belowbar, color.gray, size=size.tiny)
+plotshape(putTrig and not putSignal, "Short setup blocked", shape.xcross, location.abovebar, color.gray, size=size.tiny)
+bgcolor(inEvent ? color.new(color.orange, 88) : na, title="Event blackout")
+
+// ───────────────────────── Trade frames ─────────────────────────
+type TradeFrame
+    int side
+    int startBar
+    float entry
+    float stop
+    float target
+    int qty
+    int score
+    string kind
+    box rewardBox
+    box riskBox
+    line entryLine
+    line stopLine
+    line targetLine
+    label entryLabel
+    label stopLabel
+    label targetLabel
+    string outcome
+    float stop0
+    float target0
+    float risk0
+    float bestPx
+    string tradeId
+    bool notified
+
+var array<TradeFrame> frames = array.new<TradeFrame>()
+var array<float> resR = array.new<float>()
+var array<int> resT = array.new<int>()
+var array<string> resK = array.new<string>()
+
+f_price(float value) =>
+    str.tostring(value, format.mintick)
+
+f_lv(float value) =>
+    na(value) ? "—" : str.tostring(value, format.mintick)
+
+f_act(string result) =>
+    result == "TP TOUCHED" ? "EXIT_TP" : (result == "SL TOUCHED" or result == "SL (BOTH TOUCHED)") ? "EXIT_SL" : "EXPIRE"
+
+// Same JSON the Render receiver validates: token, trade_id, action, timestamp, symbol, direction, entry, stop, target.
+f_payload(string act, string tid, int side, float entry, float sl, float tp) =>
+    string stamp = str.format_time(timenow, "yyyy-MM-dd'T'HH:mm:ss'Z'", "UTC")
+    '{"token":"' + webhookToken + '","trade_id":"' + tid + '","action":"' + act + '","timestamp":"' + stamp + '","symbol":"SPY","direction":"' + (side == 1 ? "CALL" : "PUT") + '","entry":' + f_price(entry) + ',"stop":' + f_price(sl) + ',"target":' + f_price(tp) + '}'
+
+// Freezes a frame at its result and records its R multiple (vs the ORIGINAL risk) for the dashboard stats.
+f_close(TradeFrame fr, string result, float exitPrice) =>
+    fr.outcome := result
+    float riskPx = math.max(fr.risk0, syminfo.mintick)
+    float rVal = result == "TP TOUCHED" ? fr.side * (fr.target - fr.entry) / riskPx : (result == "SL TOUCHED" or result == "SL (BOTH TOUCHED)") ? fr.side * (fr.stop - fr.entry) / riskPx : fr.side * (exitPrice - fr.entry) / riskPx
+    array.push(resR, rVal)
+    array.push(resT, time)
+    array.push(resK, fr.kind)
+    label.set_text(fr.entryLabel, (fr.side == 1 ? "CALL" : "PUT") + " ENTRY " + f_price(fr.entry) + "\n" + fr.kind + "\n" + result)
+    label.set_color(fr.entryLabel, color.gray)
+    int finishBar = math.max(fr.startBar + 4, bar_index)
+    box.set_right(fr.rewardBox, finishBar)
+    box.set_right(fr.riskBox, finishBar)
+    line.set_x2(fr.entryLine, finishBar)
+    line.set_x2(fr.stopLine, finishBar)
+    line.set_x2(fr.targetLine, finishBar)
+    label.set_x(fr.entryLabel, finishBar)
+    label.set_x(fr.stopLabel, finishBar)
+    label.set_x(fr.targetLabel, finishBar)
+    rVal
+
+bool stopEvent = false
+bool targetEvent = false
+bool otherExitEvent = false
+
+if barstate.isconfirmed
+    // Resolve the open frame first. The entry candle's earlier wick is never tested
+    // against a stop that was established at its close.
+    if array.size(frames) > 0
+        previous = array.get(frames, array.size(frames) - 1)
+        if previous.outcome == "OPEN" and bar_index > previous.startBar
+            hitStop = previous.side == 1 ? low <= previous.stop : high >= previous.stop
+            hitTarget = previous.side == 1 ? high >= previous.target : low <= previous.target
+            bool sarExit = exitOnSarFlip and (previous.side == 1 ? sarBear : sarBull)
+            bool eod = flattenEOD and minsSinceOpen >= 385
+            string result = hitStop ? (hitTarget ? "SL (BOTH TOUCHED)" : "SL TOUCHED") : hitTarget ? "TP TOUCHED" : sarExit ? "SAR FLIP EXIT" : eod ? "EOD CLOSE" : "OPEN"
+            if result != "OPEN"
+                f_close(previous, result, close)
+                stopEvent := hitStop
+                targetEvent := not hitStop and hitTarget
+                otherExitEvent := not hitStop and not hitTarget
+                if previous.notified
+                    alert(f_payload(f_act(result), previous.tradeId, previous.side, previous.entry, previous.stop0, previous.target0), alert.freq_once_per_bar_close)
+            else if useTrail
+                // Trail after the exit checks, so a level only moves for the NEXT bar. Levels never loosen.
+                previous.bestPx := previous.side == 1 ? math.max(previous.bestPx, high) : math.min(previous.bestPx, low)
+                float openProfit = previous.side * (previous.bestPx - previous.entry)
+                if openProfit >= trailStartR * previous.risk0
+                    float newStop = math.round_to_mintick(previous.entry + previous.side * openProfit * (1 - giveBackPct / 100))
+                    if (previous.side == 1 and newStop > previous.stop) or (previous.side == -1 and newStop < previous.stop)
+                        previous.stop := newStop
+                        line.set_y1(previous.stopLine, newStop)
+                        line.set_y2(previous.stopLine, newStop)
+                        label.set_y(previous.stopLabel, newStop)
+                        label.set_text(previous.stopLabel, "SL " + f_price(newStop) + " (trail)")
+                        box.set_top(previous.riskBox, math.max(previous.entry, newStop))
+                        box.set_bottom(previous.riskBox, math.min(previous.entry, newStop))
+                if useFlowTP and (previous.side == 1 ? flowBull : flowBear)
+                    float newTp = math.round_to_mintick(close + previous.side * previous.risk0 * tpAheadR)
+                    if (previous.side == 1 and newTp > previous.target) or (previous.side == -1 and newTp < previous.target)
+                        previous.target := newTp
+                        line.set_y1(previous.targetLine, newTp)
+                        line.set_y2(previous.targetLine, newTp)
+                        label.set_y(previous.targetLabel, newTp)
+                        label.set_text(previous.targetLabel, "TP " + f_price(newTp) + " (flow)")
+                        box.set_top(previous.rewardBox, math.max(previous.entry, newTp))
+                        box.set_bottom(previous.rewardBox, math.min(previous.entry, newTp))
+
+    if callSignal or putSignal
+        int side = callSignal ? 1 : -1
+        int sig = callSignal ? scoreCall : scorePut
+        string kindTxt = callSignal ? callType + " " + callName : putType + " " + putName
+        bool blocked = false
+        if array.size(frames) > 0
+            lastF = array.get(frames, array.size(frames) - 1)
+            if lastF.outcome == "OPEN"
+                if lastF.side == side
+                    blocked := true     // already in this direction: no stacking
+                else
+                    f_close(lastF, "REVERSED", close)
+                    otherExitEvent := true
+                    if lastF.notified
+                        alert(f_payload("EXPIRE", lastF.tradeId, lastF.side, lastF.entry, lastF.stop0, lastF.target0), alert.freq_once_per_bar_close)
+        if not blocked
+            float entry = math.round_to_mintick(close)
+            float stop = math.round_to_mintick(callSignal ? callStop : putStop)
+            float risk = math.max(math.abs(entry - stop), syminfo.mintick)
+            float fallbackR = str.startswith(kindTxt, "SWEEP") ? rewardR : trendRewardR
+            float target = math.round_to_mintick(entry + side * risk * fallbackR)
+            if useStructTP
+                float best = na
+                array<float> pools = side == 1 ? hiLv : loLv
+                for i = 0 to array.size(pools) - 1
+                    float P = array.get(pools, i)
+                    if not na(P)
+                        float dist = (P - entry) * side
+                        if dist >= risk * minTPR and dist <= risk * maxTPR
+                            if na(best) or dist < (best - entry) * side
+                                best := P
+                if not na(best)
+                    target := math.round_to_mintick(best - side * atrValue * 0.05)
+            float rrActual = math.abs(target - entry) / risk
+            int qty = math.max(1, math.floor(riskDollars / risk))
+            int rightEdge = bar_index + frameBars
+            string direction = side == 1 ? "CALL" : "PUT"
+            string tradeId = "SPY-" + timeframe.period + "-" + str.tostring(time)
+            bool notified = sendWebhook and barstate.isrealtime and str.length(webhookToken) >= 32
+            string infoText = "Score " + str.tostring(sig) + " | Qty " + str.tostring(qty) + " | Risk $" + str.tostring(math.round(risk * qty)) + "\nATM REF " + str.tostring(math.round(entry), "#") + (side == 1 ? "C" : "P") + " x " + str.tostring(contracts)
+            reward = box.new(left=bar_index, top=math.max(entry, target), right=rightEdge, bottom=math.min(entry, target), border_color=color.teal, border_width=2, bgcolor=color.new(color.teal, 78), text="TAKE PROFIT " + f_price(target) + " | " + str.tostring(rrActual, "#.##") + "R", text_color=color.teal, text_size=size.normal, text_halign=text.align_right, text_valign=side == 1 ? text.align_top : text.align_bottom)
+            danger = box.new(left=bar_index, top=math.max(entry, stop), right=rightEdge, bottom=math.min(entry, stop), border_color=color.red, border_width=2, bgcolor=color.new(color.red, 83), text="STOP LOSS " + f_price(stop), text_color=color.red, text_size=size.normal, text_halign=text.align_right, text_valign=side == 1 ? text.align_bottom : text.align_top)
+            entryLine = line.new(bar_index, entry, rightEdge, entry, color=color.blue, width=3)
+            stopLine = line.new(bar_index, stop, rightEdge, stop, color=color.red, width=2)
+            targetLine = line.new(bar_index, target, rightEdge, target, color=color.teal, width=2)
+            entryLabel = label.new(rightEdge, entry, direction + " ENTRY " + f_price(entry) + "\n" + kindTxt + "\n" + infoText, style=label.style_label_left, color=color.blue, textcolor=color.white, size=size.normal)
+            stopLabel = label.new(rightEdge, stop, "SL " + f_price(stop), style=label.style_label_left, color=color.red, textcolor=color.white, size=size.normal)
+            targetLabel = label.new(rightEdge, target, "TP " + f_price(target), style=label.style_label_left, color=color.teal, textcolor=color.white, size=size.normal)
+            array.push(frames, TradeFrame.new(side=side, startBar=bar_index, entry=entry, stop=stop, target=target, qty=qty, score=sig, kind=kindTxt, rewardBox=reward, riskBox=danger, entryLine=entryLine, stopLine=stopLine, targetLine=targetLine, entryLabel=entryLabel, stopLabel=stopLabel, targetLabel=targetLabel, outcome="OPEN", stop0=stop, target0=target, risk0=risk, bestPx=entry, tradeId=tradeId, notified=notified))
+            tradesToday += 1
+            if notified
+                alert(f_payload("ENTRY", tradeId, side, entry, stop, target), alert.freq_once_per_bar_close)
+
+    while array.size(frames) > keepFrames
+        old = array.shift(frames)
+        box.delete(old.rewardBox)
+        box.delete(old.riskBox)
+        line.delete(old.entryLine)
+        line.delete(old.stopLine)
+        line.delete(old.targetLine)
+        label.delete(old.entryLabel)
+        label.delete(old.stopLabel)
+        label.delete(old.targetLabel)
+
+// Extend only the newest open frame to the right.
+if array.size(frames) > 0
+    latest = array.get(frames, array.size(frames) - 1)
+    if latest.outcome == "OPEN"
+        rightEdge = bar_index + frameBars
+        box.set_right(latest.rewardBox, rightEdge)
+        box.set_right(latest.riskBox, rightEdge)
+        line.set_x2(latest.entryLine, rightEdge)
+        line.set_x2(latest.stopLine, rightEdge)
+        line.set_x2(latest.targetLine, rightEdge)
+        label.set_x(latest.entryLabel, rightEdge)
+        label.set_x(latest.stopLabel, rightEdge)
+        label.set_x(latest.targetLabel, rightEdge)
+
+// ───────────────────────── Dashboard + status label ─────────────────────────
+var table panel = table.new(tablePosStr, 2, 25, bgcolor=color.new(color.black, 12), border_width=1)
+var label statusLbl = na
+
+f_cell(int r, string label, string val, color c) =>
+    table.cell(panel, 0, r, label, text_color=color.white, text_size=size.small)
+    table.cell(panel, 1, r, val, text_color=c, text_size=size.small)
+
+f_stat(int n, int w, float r) =>
+    n == 0 ? "no trades" : str.tostring(n) + " | " + str.tostring(w * 100.0 / n, "#") + "% | " + str.tostring(r, "#.##") + "R"
+
+if barstate.islast
+    bool inTrade = false
+    int openSide = 0
+    string openKind = ""
+    if array.size(frames) > 0
+        lf = array.get(frames, array.size(frames) - 1)
+        inTrade := lf.outcome == "OPEN"
+        openSide := lf.side
+        openKind := lf.kind
+    string trendTxt = bullTrend ? "BULL" : bearTrend ? "BEAR" : "MIXED"
+    string statusTxt = inTrade ? "IN TRADE — " + (openSide == 1 ? "CALL" : "PUT") + " (" + openKind + ")" : inEvent ? "EVENT BLACKOUT — NO NEW ENTRIES" : armSide == 1 ? "SELL-SIDE GRAB " + armNm + " — WAIT FOR RECLAIM" : armSide == -1 ? "BUY-SIDE GRAB " + armNm + " — WAIT FOR RECLAIM" : bullTrend ? "WAITING FOR ENTRY — BULL TREND, NEEDS PULLBACK / GRAB" : bearTrend ? "WAITING FOR ENTRY — BEAR TREND, NEEDS PULLBACK / GRAB" : "WAITING FOR ENTRY — NO TREND, NO LIQUIDITY GRAB"
+    color statusCol = inTrade ? color.new(color.teal, 35) : inEvent ? color.new(color.orange, 40) : (armSide != 0 or bullTrend or bearTrend) ? color.new(color.blue, 45) : color.new(color.orange, 55)
+
+    if showStatusLabel
+        if na(statusLbl)
+            statusLbl := label.new(bar_index + 2, high, statusTxt, style=label.style_label_left, color=statusCol, textcolor=color.white, size=size.normal)
+        else
+            label.set_xy(statusLbl, bar_index + 2, high)
+            label.set_text(statusLbl, statusTxt)
+            label.set_color(statusLbl, statusCol)
+
+    if showContext
+        // Self-scoring over the last N days of LOADED history (model fills: no slippage, no commissions).
+        int cutoff = time - statDays * 86400000
+        array<string> kinds = array.from("SWEEP", "FRESH", "PULLBACK", "BREAKOUT")
+        array<int> nK = array.new<int>(4, 0)
+        array<int> wK = array.new<int>(4, 0)
+        array<float> rK = array.new<float>(4, 0.0)
+        int nAll = 0
+        float rAll = 0.0
+        float gp = 0.0
+        float gl = 0.0
+        if array.size(resR) > 0
+            for i = 0 to array.size(resR) - 1
+                if array.get(resT, i) >= cutoff
+                    float v = array.get(resR, i)
+                    string tp = array.get(str.split(array.get(resK, i), " "), 0)
+                    int idx = array.indexof(kinds, tp)
+                    if idx >= 0
+                        array.set(nK, idx, array.get(nK, idx) + 1)
+                        array.set(wK, idx, array.get(wK, idx) + (v > 0 ? 1 : 0))
+                        array.set(rK, idx, array.get(rK, idx) + v)
+                    nAll += 1
+                    rAll += v
+                    if v > 0
+                        gp += v
+                    else
+                        gl -= v
+        float pf = gl > 0 ? gp / gl : na
+
+        table.cell(panel, 0, 0, "STATUS", text_color=color.white, bgcolor=statusCol)
+        table.cell(panel, 1, 0, statusTxt, text_color=color.white, bgcolor=statusCol, text_size=size.large)
+        f_cell(1, "TREND (SAR + EMA stack)", trendTxt + " | SAR " + (sarBull ? "bull" : "bear") + " | stack " + (stackBull ? "bull" : stackBear ? "bear" : "flat"), bullTrend ? color.lime : bearTrend ? color.red : color.orange)
+        f_cell(2, "PDH / PDL", f_lv(pdh) + " / " + f_lv(pdl), color.yellow)
+        f_cell(3, "ONH / ONL", f_lv(onH) + " / " + f_lv(onL), color.silver)
+        f_cell(4, "ORH / ORL", f_lv(orH) + " / " + f_lv(orL), color.white)
+        f_cell(5, "VWAP / 15m / 60m", (close > vwapPrice ? "ABOVE" : "BELOW") + " / " + (close15 > ema15TF ? "BULL" : "BEAR") + " / " + (close60 > ema60TF ? "BULL" : "BEAR"), color.white)
+        f_cell(6, "Delta bar / 3-bar (est.)", str.tostring(barDelta, format.volume) + " / " + str.tostring(deltaSum, format.volume), deltaSum > 0 ? color.lime : color.red)
+        f_cell(7, "CVD vs its EMA", cvdUp ? "RISING" : "FALLING", cvdUp ? color.lime : color.red)
+        f_cell(8, "Rel. volume / ATR", str.tostring(rvol, "#.##") + " / " + str.tostring(atrValue, "#.##"), nz(rvol) >= 1.0 ? color.lime : color.orange)
+        if array.size(frames) > 0
+            latest = array.get(frames, array.size(frames) - 1)
+            f_cell(9, "LATEST SIGNAL", (latest.side == 1 ? "CALL " : "PUT ") + latest.kind + " (" + str.tostring(latest.score) + ")", latest.side == 1 ? color.lime : color.red)
+            f_cell(10, "SPY ENTRY", f_price(latest.entry), color.aqua)
+            f_cell(11, "STOP LOSS (trails)", f_price(latest.stop), color.red)
+            f_cell(12, "TAKE PROFIT (flow)", f_price(latest.target), color.lime)
+            f_cell(13, "QTY (SPY shares)", str.tostring(latest.qty), color.white)
+            f_cell(14, "LAST FRAME RESULT", latest.outcome, color.white)
+        else
+            f_cell(9, "LATEST SIGNAL", "NONE YET", color.orange)
+        f_cell(15, "LAST BLOCKED SETUP", lastBlock, color.orange)
+        f_cell(16, "MODEL STATS — last " + str.tostring(statDays) + "d", "trades | win | R", color.white)
+        f_cell(17, "SWEEP", f_stat(array.get(nK, 0), array.get(wK, 0), array.get(rK, 0)), array.get(rK, 0) >= 0 ? color.lime : color.red)
+        f_cell(18, "FRESH", f_stat(array.get(nK, 1), array.get(wK, 1), array.get(rK, 1)), array.get(rK, 1) >= 0 ? color.lime : color.red)
+        f_cell(19, "PULLBACK", f_stat(array.get(nK, 2), array.get(wK, 2), array.get(rK, 2)), array.get(rK, 2) >= 0 ? color.lime : color.red)
+        f_cell(20, "BREAKOUT", f_stat(array.get(nK, 3), array.get(wK, 3), array.get(rK, 3)), array.get(rK, 3) >= 0 ? color.lime : color.red)
+        f_cell(21, "TOTAL | profit factor", nAll == 0 ? "—" : str.tostring(nAll) + " | " + str.tostring(rAll, "#.##") + "R | PF " + (na(pf) ? "∞" : str.tostring(pf, "#.##")), rAll >= 0 ? color.lime : color.red)
+        f_cell(22, "WEBHOOK", sendWebhook ? (str.length(webhookToken) >= 32 ? "ON — TOKEN SET" : "ON — TOKEN MISSING/SHORT") : "OFF", sendWebhook and str.length(webhookToken) >= 32 ? color.lime : color.orange)
+        f_cell(23, "ADX / MFI / flow", str.tostring(adxV, "#.0") + " / " + str.tostring(mfiV, "#") + " / " + (flowBull ? "BUYERS" : flowBear ? "SELLERS" : "NEUTRAL"), flowBull ? color.lime : flowBear ? color.red : color.orange)
+        f_cell(24, "VIX / EVENT", (useVix ? str.tostring(vixV, "#.0") + (vixRiskOff ? " RISK-OFF" : " ok") : "VIX off") + " / " + (inEvent ? "BLACKOUT" : "clear"), vixRiskOff or inEvent ? color.orange : color.lime)
+
+// ───────────────────────── Alert conditions ─────────────────────────
+// For automation, create ONE alert: Condition = this indicator -> "Any alert() function call".
+alertcondition(callSignal, "CALL signal — chart only", "vr31 CALL: trend/liquidity, delta, quality and macro filters passed.")
+alertcondition(putSignal, "PUT signal — chart only", "vr31 PUT: trend/liquidity, delta, quality and macro filters passed.")
+alertcondition(stopEvent, "Frame stop touched", "Modeled SPY stop (possibly trailed) touched; not an option fill confirmation.")
+alertcondition(targetEvent, "Frame target touched", "Modeled SPY target touched; not an option fill confirmation.")
+alertcondition(otherExitEvent, "Frame closed (reversal / SAR flip / EOD)", "Frame closed by an opposite signal, a PSAR flip, or the 15:55 end-of-day rule.")
