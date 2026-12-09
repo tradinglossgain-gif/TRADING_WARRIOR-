@@ -26,6 +26,6 @@ services:
       - key: WEBULL_ACCOUNT_NUMBER
         sync: false
       - key: PAPER_PREMIUM_CAP
-        value: "3.00"
+        value: "5.00"
       - key: WEBULL_OPENAPI_TOKEN_DIR
         value: /var/data/webull-token
