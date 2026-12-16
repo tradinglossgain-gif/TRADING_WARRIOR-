@@ -46,11 +46,16 @@ SPY points. Fills are idealized underlying-price fills, not option prices.
 Only future accepted entries are queued after enablement; old dry-run events
 are never replayed. Contract, trade state, and deterministic buy/sell IDs persist
 in SQLite. Uncertain submissions are looked up, never automatically resubmitted.
-New entries are blocked while any paper order/position is unresolved. Unfilled
+New entries are blocked while any paper order or position is unresolved and has no
+requested exit. An entry that arrives after an exit is requested queues behind that
+exit and is skipped if its signal is over 90 seconds old when reached. Unfilled
 entries are cancelled after 60 seconds, and their final fill/cancellation status
 must be confirmed. Partial entry fills are reconciled, and exit sells only the
 quantity confirmed filled. Exit signals close the same filled contract using a
-market SELL_TO_CLOSE order. A server-side 15:59 New York cutoff requests closure even
+market SELL_TO_CLOSE order. A 15% trailing stop runs on each filled option: it tracks
+the peak option bid since the average fill price and requests the same exit when the bid
+falls to 85% of that peak. The entry limit is the baseline if the fill price is unavailable.
+A stale quote never triggers an exit. A server-side 15:59 New York cutoff requests closure even
 if an exit webhook is lost. In paper mode the pause file also requests closure
 of worker-owned positions while blocking new entries. Broker outages and failed
 exits require reconciliation. Never replace the database to bypass order state.
@@ -159,7 +164,8 @@ position. In dry-run mode the receiver also allows one active **signal setup**;
 if an exit delivery is missed, later entries are blocked: pause and reconcile
 the signal records before resuming. In paper mode, a setup left active by a
 missed exit does not block entries; only unresolved paper orders or positions
-do. Do not delete the database to bypass duplicate protection. Alert/script
+without a requested exit do. Do not delete the database to bypass duplicate
+protection. Alert/script
 restarts also require reconciliation because prior entry-notification state
 does not survive in Pine.
 

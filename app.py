@@ -271,7 +271,8 @@ def create_app(settings: Settings, clock=None, broker=None):
                 # Paper mode relies on the open-trade check below; a setup left active by a missed EXIT must not block entries.
                 if not settings.paper_enabled and db.execute("SELECT 1 FROM setups WHERE active=1").fetchone():
                     raise HTTPException(409, "A signal setup is already active")
-                if settings.paper_enabled and db.execute("SELECT 1 FROM paper_trades WHERE state NOT IN ('CLOSED','SKIPPED')").fetchone():
+                # A trade whose exit is already requested does not block a reversal entry; the worker closes it first and the entry queues behind it.
+                if settings.paper_enabled and db.execute("SELECT 1 FROM paper_trades WHERE state NOT IN ('CLOSED','SKIPPED') AND exit_requested=0").fetchone():
                     raise HTTPException(409, "A paper trade is pending, open, or requires reconciliation")
                 count = db.execute("SELECT COUNT(*) FROM setups WHERE day=?", (day,)).fetchone()[0]
                 if count >= settings.daily_limit:

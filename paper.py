@@ -5,7 +5,7 @@ import sqlite3
 import threading
 import uuid
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -15,6 +15,8 @@ TERMINAL = ("CLOSED", "SKIPPED")
 NY = ZoneInfo("America/New_York")
 # Sandbox option data can be 15 minutes delayed without a real-time subscription; allow up to 20 minutes.
 MAX_QUOTE_AGE_SECONDS = 20 * 60
+# Exit when the option bid falls to 85% of its peak since fill (a 15% trailing stop).
+TRAILING_STOP_KEEP = Decimal("0.85")
 
 
 class BrokerError(RuntimeError):
@@ -75,7 +77,7 @@ def checked_underlying(data):
     return price
 
 
-def checked_quote(data, contract, now, premium_cap):
+def checked_option_prices(data, contract, now):
     if not isinstance(data, list):
         raise BrokerError("UNEXPECTED_QUOTE_RESPONSE")
     matches = [item for item in data if isinstance(item, dict) and item.get("symbol") == contract["symbol"]]
@@ -84,10 +86,18 @@ def checked_quote(data, contract, now, premium_cap):
     item = matches[0]
     age = now.timestamp() - int(item["quote_time"]) / 1000
     ask, bid = Decimal(str(item["ask"])), Decimal(str(item["bid"]))
-    if not -5 <= age <= MAX_QUOTE_AGE_SECONDS or not ask.is_finite() or not bid.is_finite() or not 0 < bid <= ask:
+    # A zero bid is a real exit observation (no buyers left); entries still reject it in checked_quote.
+    if not -5 <= age <= MAX_QUOTE_AGE_SECONDS or not ask.is_finite() or not bid.is_finite() or not 0 <= bid <= ask or ask <= 0:
         raise BrokerError(f"INVALID_OR_STALE_QUOTE age={age:.0f}s bid={bid} ask={ask}")
     if Decimal(str(item["strike_price"])) != Decimal(contract["strike"]):
         raise BrokerError("CONTRACT_MISMATCH")
+    return bid, ask
+
+
+def checked_quote(data, contract, now, premium_cap):
+    bid, ask = checked_option_prices(data, contract, now)
+    if bid == 0:
+        raise BrokerError(f"INVALID_OR_STALE_QUOTE bid=0 ask={ask}")
     # Buy at the observed ask, rounded up to a cent; never use underlying levels as premiums.
     from decimal import ROUND_CEILING
     limit = ask.quantize(Decimal("0.01"), rounding=ROUND_CEILING)
@@ -116,7 +126,14 @@ def checked_order(data, client_id, side, quantity=1):
         raise BrokerError("INCONSISTENT_FILL")
     if status == "PARTIAL_FILLED" and not 0 < filled < expected:
         raise BrokerError("INCONSISTENT_PARTIAL_FILL")
-    return status, int(filled)
+    try:
+        average = Decimal(str(order.get("filled_price") or "0"))
+    except InvalidOperation:
+        average = Decimal("0")
+    # Zero or unreadable prices are returned as None so the caller can fall back to the entry limit.
+    if filled == 0 or not average.is_finite() or average <= 0:
+        average = None
+    return status, int(filled), average
 
 
 class SandboxBroker:
@@ -166,6 +183,10 @@ class SandboxBroker:
         return checked_order(response_data(self.trade.order_v3.get_order_detail(self.account_id, client_id)),
                              client_id, side, quantity)
 
+    def bid(self, contract, now):
+        quote = response_data(self.data.option_market_data.get_option_snapshot(contract["symbol"], "US_OPTION"))
+        return checked_option_prices(quote, contract, now)[0]
+
     def cancel(self, client_id):
         response_data(self.trade.order_v3.cancel_order(self.account_id, client_id))
 
@@ -180,6 +201,9 @@ def initialize(db):
     columns = {row[1] for row in db.execute("PRAGMA table_info(paper_trades)")}
     if "filled_quantity" not in columns:
         db.execute("ALTER TABLE paper_trades ADD COLUMN filled_quantity INTEGER NOT NULL DEFAULT 0")
+    for name in ("fill_price", "peak_price", "exit_reason"):
+        if name not in columns:
+            db.execute(f"ALTER TABLE paper_trades ADD COLUMN {name} TEXT")
 
 
 def enqueue(db, trade_id, canonical, now):
@@ -240,6 +264,25 @@ class PaperWorker:
             columns = ",".join(f"{name}=?" for name in changes)
             db.execute(f"UPDATE paper_trades SET {columns} WHERE trade_id=?", (*changes.values(), trade_id))
 
+    def mark_filled(self, trade_id, row, filled, average):
+        # If the fill price is missing, the entry limit (at or above the fill) stands in, which exits slightly early rather than late.
+        baseline = str(average or Decimal(json.loads(row["contract"])["limit"]))
+        self.update(trade_id, state="FILLED", filled_quantity=filled, fill_price=baseline,
+                    peak_price=baseline, last_error=None)
+
+    def check_trailing_stop(self, trade_id, row, now):
+        # Uses the bid, the price a market sell receives. A stale or missing quote raises before any exit is decided.
+        contract = json.loads(row["contract"])
+        bid = self.broker.bid(contract, now)
+        previous = Decimal(row["peak_price"] or contract["limit"])
+        peak = max(previous, bid)
+        changes = {"last_error": None}
+        if peak != previous:
+            changes["peak_price"] = str(peak)
+        if bid <= peak * TRAILING_STOP_KEEP:
+            changes.update(exit_requested=1, exit_reason="TRAILING_STOP")
+        self.update(trade_id, **changes)
+
     def tick(self):
         now = self.clock()
         self.last_tick = now
@@ -282,12 +325,14 @@ class PaperWorker:
             elif state in {"BUY_SUBMITTING", "BUY_PENDING", "BUY_CANCELLING"}:
                 # A timed-out or interrupted submission is looked up, NEVER submitted again.
                 quantity = self.settings.paper_quantity
-                status, filled = self.broker.detail(row["buy_id"], "BUY", quantity)
+                status, filled, average = self.broker.detail(row["buy_id"], "BUY", quantity)
                 if status == "FILLED" and filled == quantity:
-                    self.update(trade_id, state="FILLED", filled_quantity=filled, last_error=None)
+                    self.mark_filled(trade_id, row, filled, average)
                 elif status in {"CANCELLED", "FAILED"}:
-                    self.update(trade_id, state="FILLED" if filled else "CLOSED",
-                                filled_quantity=filled, last_error=None)
+                    if filled:
+                        self.mark_filled(trade_id, row, filled, average)
+                    else:
+                        self.update(trade_id, state="CLOSED", filled_quantity=filled, last_error=None)
                 elif want_exit or state == "BUY_CANCELLING" or (now - datetime.fromisoformat(row["submitted_at"])).total_seconds() >= 60:
                     self.update(trade_id, state="BUY_CANCELLING", filled_quantity=filled)
                     self.broker.cancel(row["buy_id"])
@@ -296,9 +341,11 @@ class PaperWorker:
                 self.broker.place(json.loads(row["contract"]), row["sell_id"], "SELL",
                                   int(row["filled_quantity"]))
                 self.update(trade_id, state="SELL_PENDING", last_error=None)
+            elif state == "FILLED":
+                self.check_trailing_stop(trade_id, row, now)
             elif state in {"SELL_SUBMITTING", "SELL_PENDING"}:
                 quantity = int(row["filled_quantity"])
-                status, filled = self.broker.detail(row["sell_id"], "SELL", quantity)
+                status, filled, _ = self.broker.detail(row["sell_id"], "SELL", quantity)
                 if status == "FILLED" and filled == quantity:
                     self.update(trade_id, state="CLOSED", last_error=None)
                 elif status in {"CANCELLED", "FAILED"}:
