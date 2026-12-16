@@ -267,7 +267,8 @@ def create_app(settings: Settings, clock=None, broker=None):
                 hhmm = local.hour * 100 + local.minute
                 if local.weekday() >= 5 or not 930 <= hhmm < 1555:
                     raise HTTPException(422, "Entries allowed weekdays 09:30–15:55 New York")
-                if db.execute("SELECT 1 FROM setups WHERE active=1").fetchone():
+                # Paper mode relies on the open-trade check below; a setup left active by a missed EXIT must not block entries.
+                if not settings.paper_enabled and db.execute("SELECT 1 FROM setups WHERE active=1").fetchone():
                     raise HTTPException(409, "A signal setup is already active")
                 if settings.paper_enabled and db.execute("SELECT 1 FROM paper_trades WHERE state NOT IN ('CLOSED','SKIPPED')").fetchone():
                     raise HTTPException(409, "A paper trade is pending, open, or requires reconciliation")

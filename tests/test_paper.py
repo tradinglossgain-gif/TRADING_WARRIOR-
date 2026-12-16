@@ -210,6 +210,42 @@ def test_paper_intake_atomically_queues_and_blocks_next_entry_until_close(tmp_pa
         assert client.get("/health").json()["paper_states"] == {"SKIPPED": 1}
 
 
+def test_skipped_paper_entry_without_exit_does_not_block_next_entry(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(PaperWorker, "start", lambda self: setattr(self, "thread", SimpleNamespace(
+        is_alive=lambda: True, join=lambda timeout: None)))
+    now = [datetime(2026, 10, 12, 14, 0, tzinfo=timezone.utc)]
+    settings = Settings("x" * 40, str(tmp_path / "db"), str(tmp_path / "PAUSED"), paper_enabled=True)
+    payload = {"token": settings.token, "trade_id": "trade-1", "timestamp": now[0].isoformat(),
+               "symbol": "SPY", "direction": "CALL", "entry": 778.62, "stop": 777, "target": 782}
+    with TestClient(create_app(settings, lambda: now[0], FakeBroker())) as client:
+        assert client.post("/webhook", json=payload).json()["status"] == "queued"
+        now[0] += timedelta(seconds=91)
+        client.app.state.paper_worker.tick()
+        assert client.get("/health").json()["paper_states"] == {"SKIPPED": 1}
+        now[0] += timedelta(seconds=61)
+        second = {**payload, "trade_id": "trade-2", "timestamp": now[0].isoformat()}
+        response = client.post("/webhook", json=second)
+        assert response.status_code == 200, response.json()
+        assert response.json()["status"] == "queued"
+
+
+def test_dry_run_entry_waits_for_matching_exit_before_next_entry(tmp_path):
+    from fastapi.testclient import TestClient
+    now = [datetime(2026, 10, 12, 14, 0, tzinfo=timezone.utc)]
+    settings = Settings("x" * 40, str(tmp_path / "db"), str(tmp_path / "PAUSED"))
+    payload = {"token": settings.token, "trade_id": "trade-1", "timestamp": now[0].isoformat(),
+               "symbol": "SPY", "direction": "CALL", "entry": 778.62, "stop": 777, "target": 782}
+    with TestClient(create_app(settings, lambda: now[0])) as client:
+        assert client.post("/webhook", json=payload).json()["status"] == "recorded"
+        now[0] += timedelta(seconds=61)
+        second = {**payload, "trade_id": "trade-2", "timestamp": now[0].isoformat()}
+        assert client.post("/webhook", json=second).status_code == 409
+        assert client.post("/webhook", json={**payload, "action": "EXIT_SL"}).status_code == 200
+        assert client.post("/webhook", json=second).json()["status"] == "recorded"
+
+
 def test_preflight_requires_authentication_and_never_places_or_queues(worker):
     from fastapi.testclient import TestClient
     w, fake, now, payload = worker

@@ -152,13 +152,16 @@ conflicting reuse of an event ID is rejected. Tokens are never stored in the
 event database or returned in validation errors.
 
 Alerts older than 90 seconds or over 15 seconds in the future are rejected.
-The receiver allows one active **signal setup**, five entries per New York
-day, and a 60-second entry cooldown. Entry times are weekdays 09:30–15:55 New
-York; this is not an exchange holiday calendar. An active setup is not evidence
-of a filled position. If an exit delivery is missed, later entries are blocked:
-pause and reconcile the signal records before resuming. Do not delete the
-database to bypass duplicate protection. Alert/script restarts also require
-reconciliation because prior entry-notification state does not survive in Pine.
+The receiver allows five entries per New York day and a 60-second entry
+cooldown. Entry times are weekdays 09:30–15:55 New York; this is not an
+exchange holiday calendar. An active setup is not evidence of a filled
+position. In dry-run mode the receiver also allows one active **signal setup**;
+if an exit delivery is missed, later entries are blocked: pause and reconcile
+the signal records before resuming. In paper mode, a setup left active by a
+missed exit does not block entries; only unresolved paper orders or positions
+do. Do not delete the database to bypass duplicate protection. Alert/script
+restarts also require reconciliation because prior entry-notification state
+does not survive in Pine.
 
 Pause locally with `touch .local/PAUSED`; resume with `rm .local/PAUSED` after
 reconciliation. On Render use `/var/data/PAUSED`. This pauses intake; it does not
