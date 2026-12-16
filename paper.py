@@ -13,6 +13,8 @@ from broker_check import account_summary, client_from_env
 
 TERMINAL = ("CLOSED", "SKIPPED")
 NY = ZoneInfo("America/New_York")
+# Sandbox option data can be 15 minutes delayed without a real-time subscription; allow up to 20 minutes.
+MAX_QUOTE_AGE_SECONDS = 20 * 60
 
 
 class BrokerError(RuntimeError):
@@ -61,6 +63,18 @@ def order_payload(contract, client_id, side, limit=None, quantity=1):
     return order
 
 
+def checked_underlying(data):
+    if not isinstance(data, list):
+        raise BrokerError("UNEXPECTED_UNDERLYING_RESPONSE")
+    matches = [item for item in data if isinstance(item, dict) and item.get("symbol") == "SPY"]
+    if len(matches) != 1:
+        raise BrokerError("UNDERLYING_UNAVAILABLE")
+    price = Decimal(str(matches[0].get("price", "0")))
+    if not price.is_finite() or price <= 0:
+        raise BrokerError("UNDERLYING_UNAVAILABLE")
+    return price
+
+
 def checked_quote(data, contract, now, premium_cap):
     if not isinstance(data, list):
         raise BrokerError("UNEXPECTED_QUOTE_RESPONSE")
@@ -69,11 +83,8 @@ def checked_quote(data, contract, now, premium_cap):
         raise BrokerError("ATM_CONTRACT_UNAVAILABLE")
     item = matches[0]
     age = now.timestamp() - int(item["quote_time"]) / 1000
-    # The Webull sandbox serves delayed option quotes and reports the delay; allow exactly that much extra age.
-    delay = item.get("delay_minutes")
-    max_age = 900 + (int(delay) * 60 + 60 if isinstance(delay, (int, str)) and str(delay).isdigit() and 0 < int(delay) <= 20 else 0)
     ask, bid = Decimal(str(item["ask"])), Decimal(str(item["bid"]))
-    if not -5 <= age <= max_age or not ask.is_finite() or not bid.is_finite() or not 0 < bid <= ask:
+    if not -5 <= age <= MAX_QUOTE_AGE_SECONDS or not ask.is_finite() or not bid.is_finite() or not 0 < bid <= ask:
         raise BrokerError(f"INVALID_OR_STALE_QUOTE age={age:.0f}s bid={bid} ask={ask}")
     if Decimal(str(item["strike_price"])) != Decimal(contract["strike"]):
         raise BrokerError("CONTRACT_MISMATCH")
@@ -126,6 +137,9 @@ class SandboxBroker:
         self.account_id = matches[0]["account_id"]
         self.premium_cap = premium_cap
         self.quantity = quantity
+
+    def underlying_price(self):
+        return checked_underlying(response_data(self.data.market_data.get_snapshot("SPY", "US_STOCK")))
 
     def prepare(self, payload, client_id, now):
         contract = atm_contract(payload, now)

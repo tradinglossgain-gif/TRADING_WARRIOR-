@@ -81,10 +81,10 @@ paper orders. Reloading/recreating an alert requires reconciliation with any
 paper positions already tracked on Render.
 
 SPY reference levels do not specify an option's execution price or dollar risk.
-The existing worker independently selects an ATM option and buys at a freshly
-quoted ask within its premium cap; it does not follow an ITM contract reference
-or assume the indicator's theoretical entry was a real fill. Its dollar premium
-cap is a purchase cap, not a guaranteed stop-loss cap.
+The existing worker independently selects an ATM option and buys at a quoted
+ask no more than 20 minutes old, within its premium cap; it does not follow an
+ITM contract reference or assume the indicator's theoretical entry was a real
+fill. Its dollar premium cap is a purchase cap, not a guaranteed stop-loss cap.
 
 ## Validation limits
 

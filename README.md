@@ -14,10 +14,10 @@ the verified cash-account number, and a five-contract preview are configured and
 validated. Local runs remain dry-run unless the setting is explicitly enabled.
 It selects today's SPY option at the nearest whole-dollar strike to the signal
 entry price (half-dollar ties round upward), confirms that exact contract with
-a fresh option snapshot, and buys five contracts at its quoted ask with a DAY
-limit order. Quantity is configurable from 1 to 5 with `PAPER_QUANTITY` and
-defaults to 5. Default premium cap: $3.00 per share ($300 per contract, up to
-$1,500 premium for five contracts, before fees).
+an option snapshot no more than 20 minutes old, and buys five contracts at its
+quoted ask with a DAY limit order. Quantity is configurable from 1 to 5 with
+`PAPER_QUANTITY` and defaults to 5. Default premium cap: $3.00 per share ($300
+per contract, up to $1,500 premium for five contracts, before fees).
 Unavailable contracts, invalid/stale quotes, and options above the cap are skipped.
 No different strike or expiry is substituted.
 

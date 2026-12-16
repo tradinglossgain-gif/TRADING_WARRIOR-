@@ -7,7 +7,7 @@ import pytest
 
 from app import Settings, create_app
 from paper import (BrokerError, PaperWorker, atm_contract, checked_order,
-                   checked_quote, enqueue, order_payload)
+                   checked_quote, checked_underlying, enqueue, order_payload)
 
 
 class FakeBroker:
@@ -176,6 +176,30 @@ def test_invalid_quotes_and_fill_business_status_fail_closed(worker):
     partial = {"orders": [{"client_order_id": "five", "side": "BUY", "total_quantity": "5",
                             "filled_quantity": "2", "status": "PARTIAL_FILLED"}]}
     assert checked_order(partial, "five", "BUY", quantity=5) == ("PARTIAL_FILLED", 2)
+
+
+def test_option_quote_age_allows_sandbox_delay_up_to_twenty_minutes(worker):
+    w, fake, now, payload = worker
+    c = atm_contract(payload, now[0])
+    quote = {"symbol": c["symbol"], "strike_price": "779", "bid": "1.35", "ask": "1.36",
+             "quote_time": int((now[0] - timedelta(minutes=19)).timestamp() * 1000)}
+    assert checked_quote([quote], c, now[0], Decimal("3")) == "1.36"
+    too_old = {**quote, "quote_time": int((now[0] - timedelta(minutes=20, seconds=1)).timestamp() * 1000)}
+    with pytest.raises(BrokerError, match="INVALID_OR_STALE_QUOTE"):
+        checked_quote([too_old], c, now[0], Decimal("3"))
+
+
+def test_selftest_underlying_price_must_be_one_finite_spy_row():
+    now = datetime(2026, 10, 12, 14, 0, tzinfo=timezone.utc)
+    price = checked_underlying([{"symbol": "SPY", "price": "694.23"}, {"symbol": "QQQ", "price": "600"}])
+    assert price == Decimal("694.23")
+    assert atm_contract({"timestamp": now.isoformat(), "direction": "PUT", "entry": price}, now)["symbol"] \
+        == "SPY261012P00694000"
+    for data in ({"symbol": "SPY", "price": "694"}, [{"symbol": "QQQ", "price": "600"}],
+                 [{"symbol": "SPY", "price": "694"}, {"symbol": "SPY", "price": "695"}],
+                 [{"symbol": "SPY", "price": "0"}], [{"symbol": "SPY", "price": "NaN"}]):
+        with pytest.raises(BrokerError):
+            checked_underlying(data)
 
 
 def test_dry_run_records_are_not_replayed_into_paper_orders(worker):

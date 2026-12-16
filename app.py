@@ -149,7 +149,8 @@ def create_app(settings: Settings, clock=None, broker=None):
                     def selftest():
                         try:
                             now = clock()
-                            c = client.prepare({"entry": 770, "direction": "PUT", "timestamp": now.isoformat()},
+                            spy = client.underlying_price()
+                            c = client.prepare({"entry": spy, "direction": "PUT", "timestamp": now.isoformat()},
                                                "SELFTEST" + uuid.uuid4().hex[:12], now)
                             api.state.selftest = f"PREVIEW_OK {c['symbol']} limit={c['limit']}"
                         except Exception as exc:

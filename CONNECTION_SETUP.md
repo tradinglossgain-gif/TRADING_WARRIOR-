@@ -5,8 +5,9 @@ receiver rejects. Use `spy_sweep_retest_webhook.pine` for this pipeline. It keep
 the sweep/displacement/retest rules and emits JSON only after a later observed
 underlying entry-level touch. A planned setup alone does not send an entry.
 This remains close-confirmed: a touch is not proof of a broker limit fill, and
-the worker buys the option at a fresh quoted ask, not at the SPY reference price.
-SPY levels are not option premiums. There is no established profitable edge.
+the worker buys the option at a quoted ask no more than 20 minutes old, not at
+the SPY reference price. SPY levels are not option premiums. There is no
+established profitable edge.
 
 Paper ENTRY alerts must identify `source_version: sweep_retest_v1`; older
 indicator messages are rejected. This identifies the configured alert format,
