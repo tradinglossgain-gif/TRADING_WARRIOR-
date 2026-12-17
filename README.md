@@ -14,10 +14,10 @@ the verified cash-account number, and a five-contract preview are configured and
 validated. Local runs remain dry-run unless the setting is explicitly enabled.
 It selects today's SPY option at the nearest whole-dollar strike to the signal
 entry price (half-dollar ties round upward), confirms that exact contract with
-an option snapshot no more than 20 minutes old, and buys five contracts at its
-quoted ask with a DAY limit order. Quantity is configurable from 1 to 5 with
-`PAPER_QUANTITY` and defaults to 5. Default premium cap: $3.00 per share ($300
-per contract, up to $1,500 premium for five contracts, before fees).
+an option snapshot no more than 20 minutes old, checks its quoted ask against the
+premium cap, and buys five contracts with a MARKET order. Quantity is configurable
+from 1 to 5 with `PAPER_QUANTITY` and defaults to 5. Default premium cap: $3.00 per
+share ($300 per contract, up to $1,500 premium for five contracts, before fees).
 Unavailable contracts, invalid/stale quotes, and options above the cap are skipped.
 No different strike or expiry is substituted.
 
@@ -54,7 +54,7 @@ must be confirmed. Partial entry fills are reconciled, and exit sells only the
 quantity confirmed filled. Exit signals close the same filled contract using a
 market SELL_TO_CLOSE order. A 15% trailing stop runs on each filled option: it tracks
 the peak option bid since the average fill price and requests the same exit when the bid
-falls to 85% of that peak. The entry limit is the baseline if the fill price is unavailable.
+falls to 85% of that peak. The quoted ask at entry is the baseline if the fill price is unavailable.
 A stale quote never triggers an exit. A server-side 15:59 New York cutoff requests closure even
 if an exit webhook is lost. In paper mode the pause file also requests closure
 of worker-owned positions while blocking new entries. Broker outages and failed

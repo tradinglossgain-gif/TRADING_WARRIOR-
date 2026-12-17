@@ -46,22 +46,18 @@ def atm_contract(payload, now):
             "direction": direction}
 
 
-def order_payload(contract, client_id, side, limit=None, quantity=1):
+def order_payload(contract, client_id, side, quantity=1):
     if isinstance(quantity, bool) or not isinstance(quantity, int) or not 1 <= quantity <= 5:
         raise BrokerError("INVALID_QUANTITY")
     quantity_text = str(quantity)
     order = {"client_order_id": client_id, "combo_type": "NORMAL",
-             "order_type": "LIMIT" if side == "BUY" else "MARKET", "quantity": quantity_text,
+             "order_type": "MARKET", "quantity": quantity_text,
              "option_strategy": "SINGLE", "side": side, "time_in_force": "DAY",
              "entrust_type": "QTY", "instrument_type": "OPTION", "market": "US",
              "symbol": "SPY", "position_intent": "BUY_TO_OPEN" if side == "BUY" else "SELL_TO_CLOSE",
              "legs": [{"side": side, "quantity": quantity_text, "symbol": "SPY",
                        "strike_price": contract["strike"], "option_expire_date": contract["expiry"],
                        "instrument_type": "OPTION", "option_type": contract["direction"], "market": "US"}]}
-    if side == "BUY":
-        if limit is None or not Decimal(str(limit)).is_finite() or Decimal(str(limit)) <= 0:
-            raise BrokerError("INVALID_LIMIT")
-        order["limit_price"] = str(limit)
     return order
 
 
@@ -98,7 +94,8 @@ def checked_quote(data, contract, now, premium_cap):
     bid, ask = checked_option_prices(data, contract, now)
     if bid == 0:
         raise BrokerError(f"INVALID_OR_STALE_QUOTE bid=0 ask={ask}")
-    # Buy at the observed ask, rounded up to a cent; never use underlying levels as premiums.
+    # Entries are MARKET orders, so this rounded-up ask only feeds the premium cap and the
+    # fallback trailing-stop baseline. Never use underlying levels as premiums.
     from decimal import ROUND_CEILING
     limit = ask.quantize(Decimal("0.01"), rounding=ROUND_CEILING)
     if premium_cap is not None and limit > premium_cap:
@@ -163,7 +160,7 @@ class SandboxBroker:
         quote = response_data(self.data.option_market_data.get_option_snapshot(contract["symbol"], "US_OPTION"))
         contract["limit"] = checked_quote(quote, contract, now, self.premium_cap)
         preview = response_data(self.trade.order_v3.preview_order(
-            self.account_id, [order_payload(contract, client_id, "BUY", contract["limit"], self.quantity)]))
+            self.account_id, [order_payload(contract, client_id, "BUY", self.quantity)]))
         if not isinstance(preview, dict) or "estimated_cost" not in preview:
             raise BrokerError("UNCONFIRMED_PREVIEW")
         cost = Decimal(str(preview["estimated_cost"]))
@@ -174,7 +171,7 @@ class SandboxBroker:
     def place(self, contract, client_id, side, quantity=None):
         quantity = self.quantity if quantity is None else quantity
         data = response_data(self.trade.order_v3.place_order(
-            self.account_id, [order_payload(contract, client_id, side, contract.get("limit"), quantity)]))
+            self.account_id, [order_payload(contract, client_id, side, quantity)]))
         if not isinstance(data, dict) or data.get("client_order_id") != client_id or not data.get("order_id"):
             raise BrokerError("UNCONFIRMED_SUBMISSION")
 

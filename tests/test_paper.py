@@ -68,7 +68,8 @@ def test_atm_0dte_and_close_intent(worker):
     order = order_payload(c, "id", "SELL")
     assert order["position_intent"] == "SELL_TO_CLOSE" and order["quantity"] == "1"
     assert "limit_price" not in order
-    five_lot = order_payload(c, "id-5", "BUY", "1.36", quantity=5)
+    five_lot = order_payload(c, "id-5", "BUY", quantity=5)
+    assert five_lot["order_type"] == "MARKET" and "limit_price" not in five_lot
     assert five_lot["quantity"] == five_lot["legs"][0]["quantity"] == "5"
     with pytest.raises(BrokerError):
         atm_contract(payload, now[0] + timedelta(days=1))
